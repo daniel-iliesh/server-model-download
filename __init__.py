@@ -34,6 +34,7 @@ log = logging.getLogger("server-model-download")
 
 NODE_CLASS_MAPPINGS: dict[str, Any] = {}
 NODE_DISPLAY_NAME_MAPPINGS: dict[str, Any] = {}
+WEB_DIRECTORY = "./web"
 
 _DOWNLOADS: dict[str, dict[str, Any]] = {}
 _PATCH_MARKER = "/*SMD_PATCHED*/"
@@ -58,22 +59,21 @@ def _find_bundle() -> Path | None:
 
 
 def _build_replacement(var_t: str, var_n: str) -> str:
-    """Replacement body for downloadModel(t, n)."""
-    # Uses the original parameter names so no other references break.
+    """Replacement body for downloadModel(t, n).
+
+    Delegates to the global handler registered by our frontend extension
+    (smd/download-ui.js). Falls back to a plain fetch+toast if the extension
+    did not load.
+    """
     return (
         f"function downloadModel({var_t},{var_n}){{"
+        f"try{{if(window.__smd&&window.__smd.start){{window.__smd.start({var_t});return;}}}}"
+        "catch(e){console.error('[SMD] extension handler error',e);}"
         "try{"
         "fetch('/api/smd/download',{method:'POST',headers:{'Content-Type':'application/json'},"
         f"body:JSON.stringify({{url:{var_t}.url,filename:{var_t}.name,directory:{var_t}.directory}})"
-        "}).then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})})"
-        ".then(function(x){"
-        "var msg=x.ok?('Server download queued: '+x.d.filename+' -> '+x.d.path):"
-        "('Server download failed: '+(x.d&&x.d.error||'unknown'));"
-        "try{window.app&&window.app.extensionManager&&window.app.extensionManager.toast&&"
-        "window.app.extensionManager.toast.add({severity:x.ok?'success':'error',"
-        "summary:x.ok?'Server download started':'Server download failed',detail:msg,life:6000});}"
-        "catch(e){console.log('[SMD]',msg);alert(msg);}"
-        "}).catch(function(e){console.error('[SMD] error',e);alert('Server download error: '+e.message);});"
+        "}).then(function(r){return r.json()}).then(function(d){console.log('[SMD] queued',d)})"
+        ".catch(function(e){console.error('[SMD] error',e);});"
         "}catch(e){console.error('[SMD] exception',e);}"
         "}"
     )
@@ -179,11 +179,24 @@ def _sanitize_filename(name: str) -> str:
     return name
 
 
-async def _download_task(job_id: str, url: str, save_path: Path, filename: str) -> None:
+def _emit(event: str, payload: dict[str, Any]) -> None:
+    try:
+        PromptServer.instance.send_sync(event, payload)
+    except Exception:
+        pass
+
+
+async def _download_task(job_id: str, url: str, save_path: Path, filename: str, directory: str) -> None:
     job = _DOWNLOADS[job_id]
     tmp_path = save_path / (filename + ".partial")
     final_path = save_path / filename
     save_path.mkdir(parents=True, exist_ok=True)
+
+    _emit("smd.progress", {
+        "job_id": job_id, "status": "running", "filename": filename, "directory": directory,
+        "url": url, "downloaded": 0, "total": 0,
+    })
+
     try:
         timeout = aiohttp.ClientTimeout(total=None, sock_read=300)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -193,27 +206,29 @@ async def _download_task(job_id: str, url: str, save_path: Path, filename: str) 
                 total = int(resp.headers.get("content-length") or 0)
                 job["total"] = total
                 downloaded = 0
-                last_log = time.monotonic()
+                last_emit = 0.0
                 with open(tmp_path, "wb") as f:
                     async for chunk in resp.content.iter_chunked(1024 * 256):
                         f.write(chunk)
                         downloaded += len(chunk)
                         job["downloaded"] = downloaded
                         now = time.monotonic()
-                        if now - last_log >= 2:
-                            pct = (downloaded / total * 100) if total else 0
-                            log.info(
-                                "[SMD] %s: %.1f%% (%d/%d MiB)",
-                                filename,
-                                pct,
-                                downloaded // (1024 * 1024),
-                                total // (1024 * 1024) if total else 0,
-                            )
-                            last_log = now
+                        if now - last_emit >= 0.5:
+                            _emit("smd.progress", {
+                                "job_id": job_id, "status": "running",
+                                "filename": filename, "directory": directory,
+                                "downloaded": downloaded, "total": total,
+                            })
+                            last_emit = now
         tmp_path.rename(final_path)
         job["status"] = "done"
         job["finished_at"] = time.time()
         log.info("[SMD] Finished: %s", final_path)
+        _emit("smd.done", {
+            "job_id": job_id, "status": "done", "filename": filename,
+            "directory": directory, "path": str(final_path),
+            "downloaded": job.get("downloaded", 0), "total": job.get("total", 0),
+        })
     except Exception as e:
         job["status"] = "error"
         job["error"] = str(e)
@@ -224,6 +239,10 @@ async def _download_task(job_id: str, url: str, save_path: Path, filename: str) 
                 tmp_path.unlink()
         except Exception:
             pass
+        _emit("smd.error", {
+            "job_id": job_id, "status": "error", "filename": filename,
+            "directory": directory, "error": str(e),
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +295,7 @@ async def _route_download(request: web.Request) -> web.Response:
         "total": 0,
         "started_at": time.time(),
     }
-    asyncio.create_task(_download_task(job_id, url, save_dir, filename))
+    asyncio.create_task(_download_task(job_id, url, save_dir, filename, directory))
 
     log.info("[SMD] Queued download: %s -> %s", url, final_path)
     return web.json_response({
