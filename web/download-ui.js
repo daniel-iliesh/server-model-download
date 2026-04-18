@@ -5,7 +5,8 @@ import { api } from "../../scripts/api.js";
  * Server-side Model Download - frontend extension
  *
  * - Listens for smd.progress / smd.done / smd.error WebSocket events
- * - Renders a floating progress panel (bottom-right)
+ * - Renders a floating progress panel (bottom-right) that auto-collapses
+ *   to a pill when idle and stays below app modals (z-index 1000)
  * - Registers window.__smd.start, which is called by the patched
  *   downloadModel() in the core frontend bundle
  * - On completion, triggers a model-list refresh so the "Missing Models"
@@ -13,7 +14,14 @@ import { api } from "../../scripts/api.js";
  */
 
 const PANEL_ID = "smd-progress-panel";
-const LIST_ID = "smd-progress-list";
+const PILL_ID   = "smd-progress-pill";
+const LIST_ID   = "smd-progress-list";
+
+const AUTOHIDE_DONE_MS = 4000;   // remove individual finished jobs after this
+const AUTOCOLLAPSE_MS  = 2500;   // collapse panel to pill when all jobs done
+
+const jobs = new Map(); // id -> job state
+let collapseTimer = null;
 
 function fmtBytes(n) {
   if (!n || n < 0) return "0 B";
@@ -23,51 +31,118 @@ function fmtBytes(n) {
   return n.toFixed(i ? 1 : 0) + " " + u[i];
 }
 
+function activeCount() {
+  let n = 0;
+  for (const j of jobs.values()) if (j.status === "running" || j.status === "queued") n++;
+  return n;
+}
+
 function ensurePanel() {
   let p = document.getElementById(PANEL_ID);
   if (p) return p;
   p = document.createElement("div");
   p.id = PANEL_ID;
   p.style.cssText = [
-    "position:fixed","right:16px","bottom:16px","z-index:99999",
-    "width:340px","max-height:60vh","overflow-y:auto",
+    "position:fixed","right:16px","bottom:16px","z-index:1000",
+    "width:320px","max-height:50vh","overflow-y:auto",
     "background:rgba(24,24,27,0.95)","color:#e5e7eb",
     "border:1px solid #3f3f46","border-radius:10px",
     "box-shadow:0 10px 30px rgba(0,0,0,0.4)",
-    "font:12px/1.4 system-ui,sans-serif","padding:10px 12px",
+    "font:12px/1.4 system-ui,sans-serif","padding:8px 10px",
     "backdrop-filter:blur(6px)","display:none",
   ].join(";");
   p.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
-      <div style="font-weight:600;font-size:13px">Server Model Downloads</div>
-      <button id="smd-close" title="Hide" style="background:transparent;border:0;color:#a1a1aa;cursor:pointer;font-size:16px;line-height:1">×</button>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;gap:6px">
+      <div style="font-weight:600;font-size:12px;color:#d4d4d8">Server downloads</div>
+      <div style="display:flex;gap:2px">
+        <button data-act="collapse" title="Collapse" style="background:transparent;border:0;color:#a1a1aa;cursor:pointer;font-size:14px;line-height:1;padding:2px 6px">–</button>
+      </div>
     </div>
     <div id="${LIST_ID}"></div>
   `;
   document.body.appendChild(p);
-  p.querySelector("#smd-close").onclick = () => { p.style.display = "none"; };
+  p.querySelector("[data-act=collapse]").onclick = () => setCollapsed(true);
   return p;
 }
 
-function upsertJob(job) {
+function ensurePill() {
+  let el = document.getElementById(PILL_ID);
+  if (el) return el;
+  el = document.createElement("button");
+  el.id = PILL_ID;
+  el.style.cssText = [
+    "position:fixed","right:16px","bottom:16px","z-index:1000",
+    "background:rgba(24,24,27,0.9)","color:#e5e7eb",
+    "border:1px solid #3f3f46","border-radius:999px",
+    "padding:6px 10px","font:11px/1 system-ui,sans-serif",
+    "cursor:pointer","display:none","box-shadow:0 4px 12px rgba(0,0,0,0.3)",
+    "backdrop-filter:blur(6px)",
+  ].join(";");
+  el.onclick = () => setCollapsed(false);
+  document.body.appendChild(el);
+  return el;
+}
+
+function updatePill() {
+  const pill = ensurePill();
+  const active = activeCount();
+  if (active === 0) {
+    pill.style.display = "none";
+    return;
+  }
+  // average progress across active jobs
+  let totalD = 0, totalT = 0, any = false;
+  for (const j of jobs.values()) {
+    if (j.status === "running" || j.status === "queued") {
+      if (j.total) { totalD += j.downloaded; totalT += j.total; any = true; }
+    }
+  }
+  const pct = any && totalT ? ((totalD / totalT) * 100).toFixed(0) + "%" : "…";
+  pill.textContent = `▼ ${active} download${active > 1 ? "s" : ""} · ${pct}`;
+  pill.style.display = "inline-block";
+}
+
+let _userCollapsed = false;
+function isUserCollapsed() { return _userCollapsed; }
+function setCollapsed(collapsed) {
+  _userCollapsed = collapsed;
   const panel = ensurePanel();
-  panel.style.display = "block";
+  const pill = ensurePill();
+  if (collapsed) {
+    panel.style.display = "none";
+    updatePill();
+  } else {
+    clearTimeout(collapseTimer);
+    collapseTimer = null;
+    panel.style.display = "block";
+    pill.style.display = "none";
+  }
+}
+
+function scheduleAutoCollapse() {
+  if (activeCount() > 0) return;
+  clearTimeout(collapseTimer);
+  collapseTimer = setTimeout(() => setCollapsed(true), AUTOCOLLAPSE_MS);
+}
+
+function renderRow(job) {
+  const panel = ensurePanel();
   const list = panel.querySelector("#" + LIST_ID);
   let row = list.querySelector(`[data-job="${job.job_id}"]`);
   if (!row) {
     row = document.createElement("div");
     row.dataset.job = job.job_id;
-    row.style.cssText = "padding:8px 0;border-top:1px solid #27272a";
+    row.style.cssText = "padding:6px 0;border-top:1px solid #27272a";
     if (!list.firstChild) row.style.borderTop = "0";
     row.innerHTML = `
-      <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px">
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:3px">
         <span class="smd-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
         <span class="smd-pct" style="color:#a1a1aa;flex-shrink:0"></span>
       </div>
-      <div style="background:#27272a;border-radius:4px;overflow:hidden;height:6px">
+      <div style="background:#27272a;border-radius:3px;overflow:hidden;height:4px">
         <div class="smd-bar" style="background:#3b82f6;height:100%;width:0%;transition:width .25s"></div>
       </div>
-      <div class="smd-meta" style="color:#71717a;margin-top:4px;font-size:11px"></div>
+      <div class="smd-meta" style="color:#71717a;margin-top:3px;font-size:10px"></div>
     `;
     list.appendChild(row);
   }
@@ -75,31 +150,61 @@ function upsertJob(job) {
   row.querySelector(".smd-name").textContent = job.filename;
   row.querySelector(".smd-name").title = `${job.directory}/${job.filename}`;
   row.querySelector(".smd-pct").textContent =
-    job.status === "done" ? "✓ done"
-    : job.status === "error" ? "✗ error"
-    : (job.total ? pct.toFixed(1) + "%" : fmtBytes(job.downloaded));
+    job.status === "done"  ? "✓"
+  : job.status === "error" ? "✗"
+  : (job.total ? pct.toFixed(0) + "%" : fmtBytes(job.downloaded));
   const bar = row.querySelector(".smd-bar");
   bar.style.width = (job.status === "done" ? 100 : pct) + "%";
   if (job.status === "done") bar.style.background = "#22c55e";
   else if (job.status === "error") bar.style.background = "#ef4444";
   const meta = row.querySelector(".smd-meta");
-  if (job.status === "error") {
-    meta.textContent = "Error: " + (job.error || "unknown");
-  } else {
-    meta.textContent = `${job.directory} · ${fmtBytes(job.downloaded)}${job.total ? " / " + fmtBytes(job.total) : ""}`;
+  meta.textContent = job.status === "error"
+    ? ("Error: " + (job.error || "unknown"))
+    : `${job.directory} · ${fmtBytes(job.downloaded)}${job.total ? " / " + fmtBytes(job.total) : ""}`;
+}
+
+function removeRow(jobId) {
+  const panel = document.getElementById(PANEL_ID);
+  if (!panel) return;
+  const row = panel.querySelector(`[data-job="${jobId}"]`);
+  if (row) row.remove();
+  const list = panel.querySelector("#" + LIST_ID);
+  if (list && !list.firstChild) setCollapsed(true);
+}
+
+function upsertJob(job) {
+  const existing = jobs.get(job.job_id) || {};
+  const merged = { ...existing, ...job };
+  jobs.set(job.job_id, merged);
+
+  // show panel (auto-open) only while jobs are active
+  if (merged.status === "running" || merged.status === "queued") {
+    const panel = ensurePanel();
+    if (panel.style.display === "none" && !isUserCollapsed()) {
+      setCollapsed(false);
+    }
+  }
+  renderRow(merged);
+  updatePill();
+
+  if (merged.status === "done" || merged.status === "error") {
+    // remove row after delay
+    setTimeout(() => {
+      jobs.delete(merged.job_id);
+      removeRow(merged.job_id);
+      updatePill();
+    }, AUTOHIDE_DONE_MS);
+    scheduleAutoCollapse();
   }
 }
 
 function toast(severity, summary, detail) {
   try {
-    app.extensionManager?.toast?.add?.({ severity, summary, detail, life: 5000 });
+    app.extensionManager?.toast?.add?.({ severity, summary, detail, life: 4000 });
   } catch (e) { /* ignore */ }
 }
 
 async function refreshAfterDownload(job) {
-  // Best-effort: tell ComfyUI to re-read model lists so the missing model
-  // warning clears. refreshComboInNodes re-fetches object_info and updates
-  // widget choices, which feeds the "Missing Models" panel.
   try {
     if (app && typeof app.refreshComboInNodes === "function") {
       await app.refreshComboInNodes();
@@ -107,13 +212,6 @@ async function refreshAfterDownload(job) {
   } catch (e) {
     console.warn("[SMD] refreshComboInNodes failed", e);
   }
-  // Nudge the asset store if exposed (best-effort, may not exist in all versions)
-  try {
-    const store = window.__pinia_stores?.assets;
-    if (store && typeof store.invalidateCategory === "function") {
-      store.invalidateCategory(job.directory);
-    }
-  } catch (e) { /* ignore */ }
 }
 
 window.__smd = window.__smd || {};
@@ -141,7 +239,6 @@ window.__smd.start = async function(model) {
       total: 0,
       status: "queued",
     });
-    toast("info", "Server download queued", `${data.directory}/${data.filename}`);
   } catch (e) {
     toast("error", "Server download error", e.message);
   }
@@ -153,7 +250,6 @@ app.registerExtension({
     api.addEventListener("smd.progress", ev => upsertJob(ev.detail));
     api.addEventListener("smd.done", async ev => {
       upsertJob(ev.detail);
-      toast("success", "Download finished", `${ev.detail.directory}/${ev.detail.filename}`);
       await refreshAfterDownload(ev.detail);
     });
     api.addEventListener("smd.error", ev => {
