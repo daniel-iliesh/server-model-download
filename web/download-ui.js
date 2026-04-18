@@ -125,6 +125,22 @@ function scheduleAutoCollapse() {
   collapseTimer = setTimeout(() => setCollapsed(true), AUTOCOLLAPSE_MS);
 }
 
+async function cancelJob(jobId) {
+  try {
+    const r = await fetch("/api/smd/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: jobId }),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      toast("warn", "Cancel failed", d.error || ("HTTP " + r.status));
+    }
+  } catch (e) {
+    toast("error", "Cancel error", e.message);
+  }
+}
+
 function renderRow(job) {
   const panel = ensurePanel();
   const list = panel.querySelector("#" + LIST_ID);
@@ -135,32 +151,40 @@ function renderRow(job) {
     row.style.cssText = "padding:6px 0;border-top:1px solid #27272a";
     if (!list.firstChild) row.style.borderTop = "0";
     row.innerHTML = `
-      <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:3px">
-        <span class="smd-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:3px;align-items:center">
+        <span class="smd-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1"></span>
         <span class="smd-pct" style="color:#a1a1aa;flex-shrink:0"></span>
+        <button class="smd-cancel" title="Cancel" style="background:transparent;border:0;color:#a1a1aa;cursor:pointer;font-size:14px;line-height:1;padding:0 2px;display:none">×</button>
       </div>
       <div style="background:#27272a;border-radius:3px;overflow:hidden;height:4px">
         <div class="smd-bar" style="background:#3b82f6;height:100%;width:0%;transition:width .25s"></div>
       </div>
       <div class="smd-meta" style="color:#71717a;margin-top:3px;font-size:10px"></div>
     `;
+    row.querySelector(".smd-cancel").onclick = () => cancelJob(job.job_id);
     list.appendChild(row);
   }
   const pct = job.total > 0 ? Math.min(100, (job.downloaded / job.total) * 100) : 0;
   row.querySelector(".smd-name").textContent = job.filename;
   row.querySelector(".smd-name").title = `${job.directory}/${job.filename}`;
+  const active = job.status === "running" || job.status === "queued";
   row.querySelector(".smd-pct").textContent =
-    job.status === "done"  ? "✓"
-  : job.status === "error" ? "✗"
+    job.status === "done"      ? "✓"
+  : job.status === "error"     ? "✗"
+  : job.status === "cancelled" ? "⊘"
   : (job.total ? pct.toFixed(0) + "%" : fmtBytes(job.downloaded));
+  row.querySelector(".smd-cancel").style.display = active ? "inline-block" : "none";
   const bar = row.querySelector(".smd-bar");
   bar.style.width = (job.status === "done" ? 100 : pct) + "%";
   if (job.status === "done") bar.style.background = "#22c55e";
   else if (job.status === "error") bar.style.background = "#ef4444";
+  else if (job.status === "cancelled") bar.style.background = "#71717a";
   const meta = row.querySelector(".smd-meta");
   meta.textContent = job.status === "error"
     ? ("Error: " + (job.error || "unknown"))
-    : `${job.directory} · ${fmtBytes(job.downloaded)}${job.total ? " / " + fmtBytes(job.total) : ""}`;
+    : job.status === "cancelled"
+      ? `${job.directory} · cancelled`
+      : `${job.directory} · ${fmtBytes(job.downloaded)}${job.total ? " / " + fmtBytes(job.total) : ""}`;
 }
 
 function removeRow(jobId) {
@@ -187,7 +211,7 @@ function upsertJob(job) {
   renderRow(merged);
   updatePill();
 
-  if (merged.status === "done" || merged.status === "error") {
+  if (merged.status === "done" || merged.status === "error" || merged.status === "cancelled") {
     // remove row after delay
     setTimeout(() => {
       jobs.delete(merged.job_id);
@@ -255,6 +279,10 @@ app.registerExtension({
     api.addEventListener("smd.error", ev => {
       upsertJob(ev.detail);
       toast("error", "Download failed", ev.detail.error || "unknown");
+    });
+    api.addEventListener("smd.cancelled", ev => {
+      upsertJob(ev.detail);
+      toast("info", "Download cancelled", `${ev.detail.directory}/${ev.detail.filename}`);
     });
     console.log("[SMD] frontend extension loaded");
   },

@@ -186,6 +186,14 @@ def _emit(event: str, payload: dict[str, Any]) -> None:
         pass
 
 
+def _cleanup_partial(tmp_path: Path) -> None:
+    try:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    except Exception:
+        pass
+
+
 async def _download_task(job_id: str, url: str, save_path: Path, filename: str, directory: str) -> None:
     job = _DOWNLOADS[job_id]
     tmp_path = save_path / (filename + ".partial")
@@ -229,20 +237,28 @@ async def _download_task(job_id: str, url: str, save_path: Path, filename: str, 
             "directory": directory, "path": str(final_path),
             "downloaded": job.get("downloaded", 0), "total": job.get("total", 0),
         })
+    except asyncio.CancelledError:
+        job["status"] = "cancelled"
+        job["finished_at"] = time.time()
+        _cleanup_partial(tmp_path)
+        log.info("[SMD] Cancelled: %s", filename)
+        _emit("smd.cancelled", {
+            "job_id": job_id, "status": "cancelled",
+            "filename": filename, "directory": directory,
+        })
+        raise
     except Exception as e:
         job["status"] = "error"
         job["error"] = str(e)
         job["finished_at"] = time.time()
         log.exception("[SMD] Download failed for %s: %s", filename, e)
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except Exception:
-            pass
+        _cleanup_partial(tmp_path)
         _emit("smd.error", {
             "job_id": job_id, "status": "error", "filename": filename,
             "directory": directory, "error": str(e),
         })
+    finally:
+        job.pop("task", None)
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +311,8 @@ async def _route_download(request: web.Request) -> web.Response:
         "total": 0,
         "started_at": time.time(),
     }
-    asyncio.create_task(_download_task(job_id, url, save_dir, filename, directory))
+    task = asyncio.create_task(_download_task(job_id, url, save_dir, filename, directory))
+    _DOWNLOADS[job_id]["task"] = task
 
     log.info("[SMD] Queued download: %s -> %s", url, final_path)
     return web.json_response({
@@ -308,7 +325,28 @@ async def _route_download(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.get("/api/smd/status")
 async def _route_status(request: web.Request) -> web.Response:
-    return web.json_response({"jobs": list(_DOWNLOADS.values())})
+    # Strip non-serializable task handle from response
+    jobs = [{k: v for k, v in j.items() if k != "task"} for j in _DOWNLOADS.values()]
+    return web.json_response({"jobs": jobs})
+
+
+@PromptServer.instance.routes.post("/api/smd/cancel")
+async def _route_cancel(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    job_id = (data.get("job_id") or "").strip()
+    if not job_id:
+        return web.json_response({"error": "job_id required"}, status=400)
+    job = _DOWNLOADS.get(job_id)
+    if not job:
+        return web.json_response({"error": "unknown job"}, status=404)
+    task: asyncio.Task | None = job.get("task")
+    if task is None or task.done():
+        return web.json_response({"error": "job not active"}, status=409)
+    task.cancel()
+    return web.json_response({"job_id": job_id, "status": "cancelling"})
 
 
 # ---------------------------------------------------------------------------
